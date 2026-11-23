@@ -180,7 +180,14 @@ def asyncll_regions(cfg):
     topk = cfg.num_experts_per_token
     hidden_bytes = cfg.hidden_dim * cfg.max_token_type_size
     scale_bytes = cfg.scale_dim * cfg.scale_type_size
-    xfer_bytes = hidden_bytes + topk * _I32 + topk * _F32 + _I32 + scale_bytes
+    # The two legs are compiled apart and each kernel strides by its OWN dtype
+    # (hiddenBytes = hiddenDim * sizeof(T), hiddenDim halved for fp4x2), so the
+    # dispatch-only regions -- the send staging, the landing and the compact
+    # output -- are sized by the dispatch token's bytes rather than by
+    # max_token_type_size: with fp4 dispatch and a bf16 combine that is a
+    # quarter. The combine regions keep hidden_bytes.
+    disp_bytes = cfg.token_nbytes
+    xfer_bytes = disp_bytes + topk * _I32 + topk * _F32 + _I32 + scale_bytes
 
     send_slots = world_size * max_send_per_rank
     regions["inter_staging"] = send_slots * xfer_bytes
@@ -207,6 +214,8 @@ def asyncll_regions(cfg):
     else:
         per_rank = max_send_per_rank
     regions["inter_dispatch_staging"] = world_size * per_rank * hidden_bytes
+    # Dispatch's compact output: the same rows internode_regions gives it.
+    regions["inter_dispatch_out"] = world_size * per_rank * disp_bytes
 
     order.append("send_count")
     regions["send_count"] = world_size * 2 * _U64

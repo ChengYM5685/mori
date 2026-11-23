@@ -1098,9 +1098,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         taken, like every other gate here."""
         bad = []
         # Shares the internode kernels' dtype and feature range -- it reduces the
-        # same way and stages through the same slots -- except packed fp4, which
-        # only the v2/v2_ll dispatch carries.
-        dtypes = {k: v for k, v in self._INTERNODE_DTYPE.items() if v != "fp4"}
+        # same way and stages through the same slots. Packed fp4 rides the
+        # dispatch leg as on the internode path: dispatch only copies bytes
+        # (hiddenBytes = hiddenDim * sizeof(T), hiddenDim halved for fp4x2), while
+        # the combine leg reduces in its element type and so cannot be fp4.
+        dtypes = self._INTERNODE_DTYPE
         for leg, leg_dtype in (
             ("dispatch", cfg.dispatch_dtype),
             ("combine", cfg.combine_dtype),
@@ -1110,6 +1112,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     f"{leg} dtype {leg_dtype} has no AsyncLL kernel "
                     f"(have {', '.join(dtypes.values())})"
                 )
+        if cfg.combine_dtype == torch.float4_e2m1fn_x2:
+            bad.append("fp4 combine is not supported on the AsyncLL path")
+        elif cfg.is_fp4 and cfg.combine_dtype not in (torch.bfloat16, torch.float32):
+            bad.append("fp4 dispatch requires bf16 or fp32 combine on the AsyncLL path")
         if cfg.active_qp_counts:
             bad.append("active_qp_counts (AsyncLL has no set_active_qps)")
         if cfg.is_scatter:
@@ -2259,9 +2265,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return view[: self.cfg.world_size * self._seg_stride]
 
     def recv_tokens(self):
+        # fp4 packs 2 e2m1 per element of the torch dtype -> last dim is hidden/2.
+        cols = self.cfg.hidden_dim // 2 if self.cfg.is_fp4 else self.cfg.hidden_dim
         if self._seg_stride:
-            offset, cols = self._seg_layout["hidden"], self.cfg.hidden_dim
-            dtype = self.cfg.dispatch_dtype
+            offset, dtype = self._seg_layout["hidden"], self.cfg.dispatch_dtype
             return self._seg_view(
                 "seg_tokens", "inter_dispatch_inp", offset, cols, dtype
             )
@@ -2269,8 +2276,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         view = self._views.get(key)
         if view is not None:
             return view
-        # fp4 packs 2 e2m1 per element of the torch dtype -> last dim is hidden/2.
-        cols = self.cfg.hidden_dim // 2 if self.cfg.is_fp4 else self.cfg.hidden_dim
         region, rows = self._recv_region("disp_out")
         view = from_gpu_ptr(
             self.arena.local_ptr(region), (rows, cols), self.cfg.dispatch_dtype
