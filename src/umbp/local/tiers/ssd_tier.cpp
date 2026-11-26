@@ -123,10 +123,14 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
           dir_, segment::kRecordAlign);
     }
   }
+  // The driver in use, not the one asked for: io_uring falls back to POSIX
+  // when the kernel or a seccomp profile refuses it, and that is the case an
+  // operator reading this line needs to see.
+  const bool native_async = io_driver_->Capabilities().native_async;
   MORI_UMBP_INFO("[SSDTier] {}: direct_io={} verify_crc={} tier_io_threads={} io_backend={}", dir_,
                  direct_io_, ssd_config_.verify_crc, TierThreads(),
-                 ssd_config_.io.backend == UMBPIoBackend::IoUring ? "io_uring" : "posix");
-  if (direct_io_ && ssd_config_.io.backend != UMBPIoBackend::IoUring) {
+                 native_async ? "io_uring" : "posix");
+  if (direct_io_ && !native_async) {
     MORI_UMBP_WARN(
         "[SSDTier] {}: direct I/O on the POSIX backend issues one blocking pread per key "
         "(queue depth 1). Every read is now a synchronous device round trip, which will look "
