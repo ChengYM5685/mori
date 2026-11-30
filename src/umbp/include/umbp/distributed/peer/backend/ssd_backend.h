@@ -255,6 +255,11 @@ class SsdBackend : public MediumBackend {
   size_t ReclaimReadLeasesLocked(std::chrono::steady_clock::time_point now);
   // Caller MUST hold mutex_.  Frees the spans in returned_; returns how many.
   size_t DrainReturnedSpansLocked();
+  // Caller MUST hold mutex_.  True if a local read may take `page_count` more
+  // pages and still leave write_reserve_pages_ of the arena free for puts.  The
+  // first time it would say no in a call (*reclaimed false) it frees finished
+  // read leases and asks again.
+  bool ReadFitsUnderWriteReserveLocked(uint32_t page_count, bool* reclaimed);
 
   // Local address of a staging page.  Valid after Init.
   void* StagingPagePtr(uint32_t page_index) const;
@@ -306,6 +311,19 @@ class SsdBackend : public MediumBackend {
   // Key (+ window) -> its local staged read: in flight, or an extent still held.
   std::unordered_map<std::string, std::shared_ptr<SharedStage>> shared_stages_;
   bool extent_staging_ = false;  // set at Init (UMBP_SSD_EXTENT_STAGING)
+
+  // Arena pages local reads leave free for puts (UMBP_SSD_STAGING_WRITE_RESERVE_PCT,
+  // default 0 = none).  A put that finds the arena full is refused on the spot,
+  // while a local read that finds it full is kBusy and its caller comes back, so
+  // without a reserve reads can hold the whole arena and every put in that window
+  // is lost.  Set at Init.
+  uint32_t write_reserve_pages_ = 0;
+  // Most pages one local resolve stages (UMBP_SSD_LOCAL_READ_BUDGET_PCT of the
+  // arena, default 50).  The caller copies that part out, drops its holds and
+  // asks for the rest, so a smaller part holds fewer pages for less time.
+  uint32_t local_read_budget_pages_ = 0;
+  // Local resolves (or their tail) answered kBusy by the write reserve.
+  std::atomic<uint64_t> read_reserve_busy_{0};
 
   // Opt-in switch (UMBP_ENABLE_GDS=1): route SSD reads of O_DIRECT records
   // through the file->GPU GdsEngine instead of the staging arena.  Off by

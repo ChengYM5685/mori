@@ -22,6 +22,7 @@
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <msgpack.hpp>
 #include <stdexcept>
@@ -48,6 +49,17 @@ uint32_t SizeToPages(uint64_t size, uint64_t page_size) {
   if (size == 0 || page_size == 0) return 0;
   const uint64_t pages = 1 + (size - 1) / page_size;
   return pages > UINT32_MAX ? 0 : static_cast<uint32_t>(pages);
+}
+
+// An integer percentage from the environment, clamped to [lo, hi]; `def` when
+// unset or not a number.
+uint32_t EnvPercent(const char* name, uint32_t def, uint32_t lo, uint32_t hi) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') return def;
+  char* end = nullptr;
+  const long parsed = std::strtol(value, &end, 10);
+  if (end == value || *end != '\0') return def;
+  return static_cast<uint32_t>(std::clamp<long>(parsed, lo, hi));
 }
 }  // namespace
 
@@ -145,6 +157,15 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
       static_cast<uint32_t>(std::min<uint64_t>(cfg_.staging_pages, staging_size_ / cfg_.page_size));
   staging_page_used_.assign(usable_pages, false);
 
+  // Reads may not take the last write_reserve_pct of the arena; one local resolve
+  // stages at most local_read_budget_pct of it (50 = the old half-arena rule).
+  const uint32_t write_reserve_pct = EnvPercent("UMBP_SSD_STAGING_WRITE_RESERVE_PCT", 0, 0, 90);
+  const uint32_t local_read_budget_pct = EnvPercent("UMBP_SSD_LOCAL_READ_BUDGET_PCT", 50, 1, 50);
+  write_reserve_pages_ =
+      static_cast<uint32_t>(static_cast<uint64_t>(usable_pages) * write_reserve_pct / 100);
+  local_read_budget_pages_ = std::max<uint32_t>(
+      static_cast<uint32_t>(static_cast<uint64_t>(usable_pages) * local_read_budget_pct / 100), 1);
+
   // Crash-restart leftover: metadata is gone but files may remain, so used
   // capacity would diverge from owned_.  Must run before any IO.
   ssd_->DiscardLeftoverOnStartup();
@@ -161,9 +182,11 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
   StartReaper();
   MORI_UMBP_INFO(
       "[SsdBackend] Init staging_pages={} page_size={} arena_bytes={} hugepages={} "
-      "single_flight={} extent_staging={}",
+      "single_flight={} extent_staging={} write_reserve_pages={} ({}%) "
+      "local_read_budget_pages={} ({}%)",
       usable_pages, cfg_.page_size, staging_size_, cfg_.staging_use_hugepages,
-      cfg_.ssd.ssd.single_flight_reads, extent_staging_);
+      cfg_.ssd.ssd.single_flight_reads, extent_staging_, write_reserve_pages_, write_reserve_pct,
+      local_read_budget_pages_, local_read_budget_pct);
   return true;
 }
 
@@ -251,6 +274,23 @@ SsdBackend::StagingSpan SsdBackend::AcquireStagingSpanLocked(uint32_t page_count
     span = fit_from(0);
   }
   return span;
+}
+
+bool SsdBackend::ReadFitsUnderWriteReserveLocked(uint32_t page_count, bool* reclaimed) {
+  if (write_reserve_pages_ == 0) return true;
+  const uint64_t total = staging_page_used_.size();
+  const auto fits = [&] {
+    return staging_pages_in_use_.load(std::memory_order_relaxed) + page_count +
+               write_reserve_pages_ <=
+           total;
+  };
+  if (fits()) return true;
+  if (*reclaimed) return false;
+  // Finished local reads keep their pages until the reaper or a span search
+  // that finds no room; count only what is really held.
+  *reclaimed = true;
+  ReclaimReadLeasesLocked(std::chrono::steady_clock::now());
+  return fits();
 }
 
 void SsdBackend::ReturnedSpans::Return(StagingSpan span) {
@@ -842,14 +882,24 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     uint64_t requested_pages = 0;
     for (const Read& read : reads) requested_pages += read.page_count;
     if (local) {
-      // Up to half the arena, leaving the rest to concurrent readers; the first
-      // key goes past that so every call progresses.  The rest is kBusy.
-      const uint64_t budget = std::max<size_t>(staging_page_used_.size() / 2, 1);
+      // Up to local_read_budget_pages_ (half the arena unless configured),
+      // leaving the rest to concurrent readers; the first key goes past that so
+      // every call progresses.  No read takes the write reserve: a put cannot
+      // wait for room, a local reader can (kBusy, and its caller comes back).
+      // The rest is kBusy.
+      const uint64_t budget = local_read_budget_pages_ != 0
+                                  ? local_read_budget_pages_
+                                  : std::max<size_t>(staging_page_used_.size() / 2, 1);
       uint64_t taken = 0;
       size_t staged = 0;
+      bool reclaimed = false;
       for (; staged < reads.size(); ++staged) {
         Read& read = reads[staged];
         if (staged > 0 && taken + read.page_count > budget) break;
+        if (!ReadFitsUnderWriteReserveLocked(read.page_count, &reclaimed)) {
+          read_reserve_busy_.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
         read.span = AcquireStagingSpanLocked(read.page_count);
         if (read.span.page_count == 0) {
           slot_full_rejects_.fetch_add(1, std::memory_order_relaxed);
@@ -1365,6 +1415,8 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("staging_slot_full_reject", slot_full_rejects_.load(std::memory_order_relaxed));
   // The put side of the same pressure: allocations refused for lack of a span.
   event("staging_put_full_reject", put_full_rejects_.load(std::memory_order_relaxed));
+  // Local resolves sent back kBusy so reads leave the write reserve free.
+  event("staging_read_reserve_busy", read_reserve_busy_.load(std::memory_order_relaxed));
   event("staging_expired_reclaim", staging_expired_reclaims_.load(std::memory_order_relaxed));
   // Leases ended by their readers (ValidateReads with release) ahead of the timer.
   event("staging_reader_release", staging_reader_releases_.load(std::memory_order_relaxed));
