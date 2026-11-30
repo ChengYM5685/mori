@@ -234,6 +234,11 @@ SsdBackend::StagingSpan SsdBackend::AcquireStagingSpanLocked(uint32_t page_count
       if (in_use > staging_pages_peak_.load(std::memory_order_relaxed)) {
         staging_pages_peak_.store(in_use, std::memory_order_relaxed);
       }
+      const uint64_t writes = staging_write_pages_in_use_.load(std::memory_order_relaxed);
+      const uint64_t reads = in_use > writes ? in_use - writes : 0;
+      if (reads > staging_read_pages_peak_.load(std::memory_order_relaxed)) {
+        staging_read_pages_peak_.store(reads, std::memory_order_relaxed);
+      }
       staging_cursor_ = run_start + page_count;
       return StagingSpan{run_start, page_count};
     }
@@ -273,6 +278,21 @@ void SsdBackend::ReleaseStagingSpanLocked(StagingSpan span) {
     staging_page_used_[page] = false;
   }
   staging_pages_in_use_.fetch_sub(end - span.first_page, std::memory_order_relaxed);
+}
+
+void SsdBackend::AddWritePagesLocked(uint32_t pages) {
+  if (pages == 0) return;
+  const uint64_t now =
+      staging_write_pages_in_use_.fetch_add(pages, std::memory_order_relaxed) + pages;
+  if (now > staging_write_pages_peak_.load(std::memory_order_relaxed)) {
+    staging_write_pages_peak_.store(now, std::memory_order_relaxed);
+  }
+}
+
+void SsdBackend::SubWritePagesLocked(uint32_t pages) {
+  if (pages == 0) return;
+  const uint64_t was = staging_write_pages_in_use_.load(std::memory_order_relaxed);
+  staging_write_pages_in_use_.store(was > pages ? was - pages : 0, std::memory_order_relaxed);
 }
 
 void* SsdBackend::StagingPagePtr(uint32_t page_index) const {
@@ -324,7 +344,10 @@ void SsdBackend::ClearLocal() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Invalidate outstanding slots so a late Commit fails rather than
     // resurrecting a key the cluster believes is gone.
-    for (auto& [slot_id, slot] : pending_) ReleaseStagingSpanLocked(slot.span);
+    for (auto& [slot_id, slot] : pending_) {
+      ReleaseStagingSpanLocked(slot.span);
+      SubWritePagesLocked(slot.span.page_count);
+    }
     pending_.clear();
     // A span a local reader still copies out of goes back with its last hold.
     for (auto& [key, lease] : read_leases_)
@@ -482,14 +505,21 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     const StagingSpan span = AcquireStagingSpanLocked(page_count);
     if (span.page_count == 0) {
       // The arena is a real capacity limit, so this IS retry-elsewhere-worthy.
-      // A full arena fails every put; log a sample, not each key.
+      // A full arena fails every put; log a sample, not each key.  Say who held
+      // it: pending writes, or reads (leases, extents, resolves in flight).
+      const uint64_t in_use = staging_pages_in_use_.load(std::memory_order_relaxed);
+      const uint64_t writes = staging_write_pages_in_use_.load(std::memory_order_relaxed);
+      const uint64_t reads = in_use > writes ? in_use - writes : 0;
+      put_reject_write_pages_.fetch_add(writes, std::memory_order_relaxed);
+      put_reject_read_pages_.fetch_add(reads, std::memory_order_relaxed);
       const uint64_t n = put_full_rejects_.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 16 || n % 10000 == 0) {
         MORI_UMBP_WARN(
-            "[SsdBackend] Allocate key='{}' size={}: staging arena full ({} of {} pages in use) "
-            "[{} failed so far]",
-            req.key, req.size, staging_pages_in_use_.load(std::memory_order_relaxed),
-            staging_page_used_.size(), n);
+            "[SsdBackend] Allocate key='{}' size={}: staging arena full ({} of {} pages in use: "
+            "{} pending writes in {} slots, {} reads in {} leases / {} extent stages) [{} failed "
+            "so far]",
+            req.key, req.size, in_use, staging_page_used_.size(), writes, pending_.size(), reads,
+            read_leases_.size(), extent_stages_.size(), n);
       }
       out.outcome = AllocateOutcome::kFailedNoSpace;
       continue;
@@ -498,6 +528,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
     pending_.emplace(slot_id,
                      PendingSlot{slot_id, req.key, span, req.size, now + cfg_.pending_ttl});
+    AddWritePagesLocked(span.page_count);
 
     out.outcome = AllocateOutcome::kSuccessAllocated;
     out.slot_id = slot_id;
@@ -576,7 +607,10 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
   // event per key that landed.
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t i : todo) ReleaseStagingSpanLocked(slots[i].span);
+    for (size_t i : todo) {
+      ReleaseStagingSpanLocked(slots[i].span);
+      SubWritePagesLocked(slots[i].span.page_count);
+    }
     for (size_t j = 0; j < batched.size(); ++j) {
       if (ok[j]) NoteEventQueuedLocked();
     }
@@ -611,6 +645,7 @@ std::vector<bool> SsdBackend::BatchAbort(const std::vector<uint64_t>& slot_ids) 
       auto it = pending_.find(slot_id);
       if (it == pending_.end()) continue;  // idempotent: already reaped or unknown
       ReleaseStagingSpanLocked(it->second.span);
+      SubWritePagesLocked(it->second.span.page_count);
       if (it->second.record) reserved.push_back(std::move(it->second));
       pending_.erase(it);
     }
@@ -1213,6 +1248,7 @@ void SsdBackend::ReaperSweep() {
       MORI_UMBP_WARN("[SsdBackend] reaping expired slot {} (key '{}')", it->second.slot_id,
                      it->second.key);
       ReleaseStagingSpanLocked(it->second.span);
+      SubWritePagesLocked(it->second.span.page_count);
       if (it->second.record) {
         expired_records.push_back(std::move(it->second));
       } else {
@@ -1361,6 +1397,16 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));
   state("staging_pages_total", cfg_.staging_pages);
+  // Who holds the arena: pending writes vs reads, now and at peak, and summed
+  // at every put the arena refused (write / (write + read) = writes' share).
+  state("staging_write_pages_in_use",
+        staging_write_pages_in_use_.load(std::memory_order_relaxed));
+  state("staging_write_pages_peak", staging_write_pages_peak_.load(std::memory_order_relaxed));
+  state("staging_read_pages_peak", staging_read_pages_peak_.load(std::memory_order_relaxed));
+  event("staging_put_reject_write_pages", put_reject_write_pages_.load(std::memory_order_relaxed));
+  event("staging_put_reject_read_pages", put_reject_read_pages_.load(std::memory_order_relaxed));
+  // Puts BatchAllocate refused up front because the tier was full on disk.
+  event("put_disk_full_reject", disk_full_rejects_.load(std::memory_order_relaxed));
   return out;
 }
 

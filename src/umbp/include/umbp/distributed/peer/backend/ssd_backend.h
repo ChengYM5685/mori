@@ -271,6 +271,11 @@ class SsdBackend : public MediumBackend {
   // auto-flush hook once it crosses the threshold.
   void NoteEventQueuedLocked();
 
+  // Caller MUST hold mutex_.  Count a pending write's staging span in or out
+  // of staging_write_pages_in_use_ (a reserved-record slot has none).
+  void AddWritePagesLocked(uint32_t pages);
+  void SubWritePagesLocked(uint32_t pages);
+
   void StartReaper();
   void StopReaper();
   void ReaperLoop();
@@ -346,6 +351,19 @@ class SsdBackend : public MediumBackend {
   // a read).
   std::atomic<uint64_t> staging_pages_in_use_{0};
   std::atomic<uint64_t> staging_pages_peak_{0};  // written under mutex_
+  // Who holds the arena.  Pages of staged puts between Allocate and their
+  // Commit / Abort / reap; everything else in staging_pages_in_use_ is reads
+  // (read leases, extent stages, resolves in flight, staged migration reads).
+  // All written under mutex_.
+  std::atomic<uint64_t> staging_write_pages_in_use_{0};
+  std::atomic<uint64_t> staging_write_pages_peak_{0};
+  // Read side of the same split, at each span placed (may include the one span
+  // a put is about to take).
+  std::atomic<uint64_t> staging_read_pages_peak_{0};
+  // Summed over every put refused for a full arena: what held the arena at that
+  // moment.  write / (write + read) is the share pending writes had of it.
+  std::atomic<uint64_t> put_reject_write_pages_{0};
+  std::atomic<uint64_t> put_reject_read_pages_{0};
   bool initialized_ = false;
   MemoryRegistrar* registrar_ = nullptr;
 
