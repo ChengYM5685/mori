@@ -63,6 +63,94 @@ uint32_t EnvPercent(const char* name, uint32_t def, uint32_t lo, uint32_t hi) {
 }
 }  // namespace
 
+// Keys this tier evicted lately, by hash, for the evicted-then-requested
+// counters.  Two generations: once `young` holds half the capacity it becomes
+// `old`, so the last capacity/2 .. capacity evictions are remembered.  A key
+// written back into the tier is forgotten.  Diagnostics only, on its own lock
+// (taken inside mutex_ by BatchAllocate, never the other way round).
+struct SsdBackend::EvictedKeys {
+  struct Entry {
+    uint32_t evicted_s = 0;  // seconds since `start`
+    bool asked = false;      // a lookup already missed it since this eviction
+  };
+
+  explicit EvictedKeys(size_t capacity)
+      : half(std::max<size_t>(capacity / 2, 1)), start(std::chrono::steady_clock::now()) {}
+
+  static uint64_t Hash(const std::string& key) { return std::hash<std::string>{}(key); }
+  uint32_t NowS() const {
+    return static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
+            .count());
+  }
+  Entry* FindLocked(uint64_t h) {
+    if (auto it = young.find(h); it != young.end()) return &it->second;
+    if (auto it = old.find(h); it != old.end()) return &it->second;
+    return nullptr;
+  }
+  void SyncSizeLocked() { tracked.store(young.size() + old.size(), std::memory_order_relaxed); }
+
+  void Add(const std::string& key) {
+    const uint64_t h = Hash(key);
+    const uint32_t now = NowS();
+    std::lock_guard<std::mutex> lock(mu);
+    old.erase(h);
+    young[h] = Entry{now, false};
+    if (young.size() >= half) {
+      old.swap(young);
+      young.clear();
+    }
+    SyncSizeLocked();
+  }
+
+  // The key is being written back: count it once and stop attributing to it.
+  void NoteRewrite(const std::string& key) {
+    const uint64_t h = Hash(key);
+    std::lock_guard<std::mutex> lock(mu);
+    if (young.erase(h) + old.erase(h) == 0) return;
+    rewrites.fetch_add(1, std::memory_order_relaxed);
+    SyncSizeLocked();
+  }
+
+  void NoteLookups(const std::vector<std::string>& keys, const std::vector<bool>& hits) {
+    std::vector<uint64_t> missed;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i >= hits.size() || !hits[i]) missed.push_back(Hash(keys[i]));
+    }
+    if (missed.empty()) return;
+    const uint32_t now = NowS();
+    std::lock_guard<std::mutex> lock(mu);
+    for (uint64_t h : missed) {
+      Entry* e = FindLocked(h);
+      if (e == nullptr) continue;
+      lookup_misses.fetch_add(1, std::memory_order_relaxed);
+      if (e->asked) continue;
+      e->asked = true;
+      lookup_miss_keys.fetch_add(1, std::memory_order_relaxed);
+      const uint32_t age = now - e->evicted_s;
+      auto& bucket = age < 60    ? miss_lt60s
+                     : age < 300 ? miss_lt300s
+                     : age < 900 ? miss_lt900s
+                                 : miss_ge900s;
+      bucket.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  std::mutex mu;
+  const size_t half;
+  const std::chrono::steady_clock::time_point start;
+  std::unordered_map<uint64_t, Entry> young, old;
+
+  std::atomic<uint64_t> tracked{0};
+  // Every lookup miss on a remembered evicted key, and the first per eviction
+  // (by time since that eviction).
+  std::atomic<uint64_t> lookup_misses{0};
+  std::atomic<uint64_t> lookup_miss_keys{0};
+  std::atomic<uint64_t> miss_lt60s{0}, miss_lt300s{0}, miss_lt900s{0}, miss_ge900s{0};
+  // Remembered evicted keys written back into this tier (put or demotion).
+  std::atomic<uint64_t> rewrites{0};
+};
+
 SsdBackend::SsdBackend(Config cfg) : SsdBackend(std::move(cfg), nullptr, nullptr) {}
 
 SsdBackend::SsdBackend(Config cfg, std::unique_ptr<PeerSsdManager> manager,
@@ -113,6 +201,17 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
     const std::string v(env);
     if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF")
       extent_staging_ = false;
+  }
+
+  // Diagnostics: remember this many recently evicted keys (by hash, ~50 B each)
+  // and count lookups that miss them.  0 / unset = off.
+  if (const char* env = std::getenv("UMBP_SSD_EVICTED_TRACK_KEYS")) {
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && n > 0) {
+      evicted_keys_ = std::make_unique<EvictedKeys>(static_cast<size_t>(n));
+      MORI_UMBP_INFO("[SsdBackend] tracking up to {} recently evicted keys", n);
+    }
   }
 
   // ONE buffer covering every staging page, so each page is contiguous and a
@@ -513,6 +612,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.outcome = AllocateOutcome::kSuccessAlreadyExists;
       continue;
     }
+    if (evicted_keys_ != nullptr) evicted_keys_->NoteRewrite(req.key);
     const uint64_t on_disk =
         records[i] ? 0 : segment::RecordBytes(req.key.size(), static_cast<size_t>(req.size));
     if (!records[i] && disk_now + admitted + on_disk > ssd_capacity) {
@@ -1100,6 +1200,14 @@ bool SsdBackend::Contains(const std::string& key) const {
   return ssd_ != nullptr && ssd_->Exists(key);
 }
 
+std::vector<bool> SsdBackend::BatchContains(const std::vector<std::string>& keys) const {
+  std::vector<bool> out(keys.size(), false);
+  if (ssd_ == nullptr) return out;
+  for (size_t i = 0; i < keys.size(); ++i) out[i] = ssd_->Exists(keys[i]);
+  if (evicted_keys_ != nullptr) evicted_keys_->NoteLookups(keys, out);
+  return out;
+}
+
 // A remote reader copies out of a staging span, not the drive, so the copy is
 // good only while the lease it resolved is still the one in the table.  Any
 // reclaim drops the lease, and a re-stage of the same key draws a new
@@ -1168,6 +1276,7 @@ std::vector<EvictResult> SsdBackend::Evict(const std::vector<std::string>& keys)
     const uint64_t size = ssd_->SizeOf(key);
     if (size != 0 && ssd_->Evict(key)) {
       r.bytes_freed = size;
+      if (evicted_keys_ != nullptr) evicted_keys_->Add(key);
       std::lock_guard<std::mutex> lock(mutex_);
       NoteEventQueuedLocked();  // PeerSsdManager queued the REMOVE
     }
@@ -1429,6 +1538,34 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("migration_staged", migrations_staged_.load(std::memory_order_relaxed));
   event("write_in_place", ssd_->WritesInPlace());
   event("write_in_place_aborted", ssd_->WriteInPlaceAborts());
+
+  // Segment-granular eviction against per-key LRU (PeerSsdManager::EvictionAges):
+  // victims by age relative to the LRU tail; a per-key LRU would put ~all in ge90.
+  const auto ages = ssd_->EvictionAges();
+  event("evict_age_vs_lru_lt25", ages.lt25);
+  event("evict_age_vs_lru_lt50", ages.lt50);
+  event("evict_age_vs_lru_lt90", ages.lt90);
+  event("evict_age_vs_lru_ge90", ages.ge90);
+  event("evict_victim_age_ms", ages.victim_age_ms);
+  event("evict_lru_tail_age_ms", ages.lru_tail_age_ms);
+  event("evict_victim_used_60s", ages.used_60s);
+  // Evicted, then asked for again (UMBP_SSD_EVICTED_TRACK_KEYS).  A lookup
+  // reaches this medium only after DRAM missed, so each is a miss the eviction
+  // caused (or a store-side existence check for a key about to be re-put).
+  if (evicted_keys_ != nullptr) {
+    event("evicted_lookup_miss", evicted_keys_->lookup_misses.load(std::memory_order_relaxed));
+    event("evicted_lookup_miss_keys",
+          evicted_keys_->lookup_miss_keys.load(std::memory_order_relaxed));
+    event("evicted_lookup_miss_lt60s", evicted_keys_->miss_lt60s.load(std::memory_order_relaxed));
+    event("evicted_lookup_miss_lt300s",
+          evicted_keys_->miss_lt300s.load(std::memory_order_relaxed));
+    event("evicted_lookup_miss_lt900s",
+          evicted_keys_->miss_lt900s.load(std::memory_order_relaxed));
+    event("evicted_lookup_miss_ge900s",
+          evicted_keys_->miss_ge900s.load(std::memory_order_relaxed));
+    event("evicted_rewrite", evicted_keys_->rewrites.load(std::memory_order_relaxed));
+    state("evicted_tracked", evicted_keys_->tracked.load(std::memory_order_relaxed));
+  }
 
   // Bytes that actually crossed the device boundary, as opposed to the logical
   // bytes in mori_umbp_backend_bytes_total.  Reads exclude single-flight merges,

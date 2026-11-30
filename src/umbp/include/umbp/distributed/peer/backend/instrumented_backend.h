@@ -78,6 +78,11 @@ class InstrumentedBackend final : public MediumBackend {
   TierCapacity Capacity() const override { return inner_->Capacity(); }
   uint64_t OwnedKeyCount() const override { return inner_->OwnedKeyCount(); }
   bool Contains(const std::string& key) const override { return inner_->Contains(key); }
+  // Forwarded so the medium's own batch answer (one lock per batch; the SSD
+  // tier's evicted-key accounting) is not replaced by the default per-key loop.
+  std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override {
+    return inner_->BatchContains(keys);
+  }
   // Must forward: the default answers true, which would wave every stale read through.
   std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
                                     const std::vector<uint64_t>& generations) const override {

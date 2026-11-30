@@ -38,6 +38,14 @@
 
 namespace mori::umbp {
 
+namespace {
+int64_t SteadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
 // ---------------------------------------------------------------------------
 //  Construction
 // ---------------------------------------------------------------------------
@@ -163,6 +171,7 @@ void PeerSsdManager::TouchLocked(const std::string& key) {
   if (it == owned_.end()) return;
   lru_.splice(lru_.begin(), lru_, it->second.lru_it);  // move-to-front; iterator stays valid
   it->second.lru_it = lru_.begin();
+  it->second.last_use_ms = SteadyNowMs();
 }
 
 std::vector<bool> PeerSsdManager::WriteBatch(const std::vector<std::string>& keys,
@@ -263,7 +272,7 @@ void PeerSsdManager::RecordWrittenLocked(const std::string& key, uint64_t size) 
     return;
   }
   lru_.push_front(key);
-  owned_.emplace(key, OwnedEntry{size, lru_.begin()});
+  owned_.emplace(key, OwnedEntry{size, lru_.begin(), SteadyNowMs()});
   if (event_publishing_) {
     pending_events_.push_back(KvEvent{KvEvent::Kind::ADD, key, TierType::SSD, size});
   }
@@ -320,6 +329,26 @@ bool PeerSsdManager::Evict(const std::string& key) {
   }
   auto it = owned_.find(key);
   if (it != owned_.end()) {  // still present (a racing ClearLocal could have dropped it)
+    // Diagnostics: how this victim compares with the key a per-key LRU would
+    // have evicted instead (the tail of lru_).
+    const int64_t now_ms = SteadyNowMs();
+    const int64_t victim_age = std::max<int64_t>(now_ms - it->second.last_use_ms, 0);
+    int64_t tail_age = victim_age;
+    if (!lru_.empty()) {
+      if (auto tail = owned_.find(lru_.back()); tail != owned_.end()) {
+        tail_age = std::max<int64_t>(now_ms - tail->second.last_use_ms, victim_age);
+      }
+    }
+    auto& bucket = victim_age * 4 < tail_age        ? metrics_.evict_age_lt25
+                   : victim_age * 2 < tail_age      ? metrics_.evict_age_lt50
+                   : victim_age * 10 < tail_age * 9 ? metrics_.evict_age_lt90
+                                                    : metrics_.evict_age_ge90;
+    bucket.fetch_add(1, std::memory_order_relaxed);
+    metrics_.evict_victim_age_ms.fetch_add(static_cast<uint64_t>(victim_age),
+                                           std::memory_order_relaxed);
+    metrics_.evict_lru_tail_age_ms.fetch_add(static_cast<uint64_t>(tail_age),
+                                             std::memory_order_relaxed);
+    if (victim_age < 60000) metrics_.evict_used_60s.fetch_add(1, std::memory_order_relaxed);
     lru_.erase(it->second.lru_it);
     owned_.erase(it);
     if (event_publishing_) {

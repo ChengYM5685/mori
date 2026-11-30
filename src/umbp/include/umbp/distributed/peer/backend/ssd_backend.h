@@ -126,6 +126,10 @@ class SsdBackend : public MediumBackend {
                             bool allow_file_ref) override;
   void ReleaseMigrationRead(const std::string& key) override;
   bool Contains(const std::string& key) const override;
+  // Contains for a batch.  PeerPool's lookup asks this medium about the keys
+  // the media before it missed; with UMBP_SSD_EVICTED_TRACK_KEYS set, a miss on
+  // a key this tier evicted lately is counted (evicted_lookup_miss*).
+  std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   // Checks the staging lease a remote reader read from, not the record on disk:
   // the reader's pages point into staging.
   std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
@@ -345,6 +349,11 @@ class SsdBackend : public MediumBackend {
 
   std::atomic<uint64_t> next_slot_id_{1};
   std::atomic<bool> clear_full_sync_pending_{false};
+
+  // Keys this tier evicted lately (UMBP_SSD_EVICTED_TRACK_KEYS > 0), for the
+  // evicted-then-requested counters; null when off.  Defined in the .cpp.
+  struct EvictedKeys;
+  std::unique_ptr<EvictedKeys> evicted_keys_;
 
   // Staging-arena observability.  Relaxed atomics, never correctness state.
   // slot_full_rejects_ is the one to watch: it counts resolve batches that

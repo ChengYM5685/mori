@@ -238,6 +238,26 @@ class PeerSsdManager {
   uint64_t WriteInPlaceAborts() const {
     return metrics_.write_in_place_aborts.load(std::memory_order_relaxed);
   }
+  // Each eviction's victim against the key a per-key LRU would have taken (the
+  // LRU tail): victims by victim_age / tail_age (<0.25, <0.5, <0.9, >=0.9), the
+  // two ages summed in ms, and victims used in the last 60 s.  The tier evicts
+  // a whole segment, coldest first, so a victim can be much younger than the
+  // tail; a per-key LRU would always pick a ratio of ~1.
+  struct EvictionAgeStats {
+    uint64_t lt25 = 0, lt50 = 0, lt90 = 0, ge90 = 0;
+    uint64_t victim_age_ms = 0, lru_tail_age_ms = 0, used_60s = 0;
+  };
+  EvictionAgeStats EvictionAges() const {
+    EvictionAgeStats out;
+    out.lt25 = metrics_.evict_age_lt25.load(std::memory_order_relaxed);
+    out.lt50 = metrics_.evict_age_lt50.load(std::memory_order_relaxed);
+    out.lt90 = metrics_.evict_age_lt90.load(std::memory_order_relaxed);
+    out.ge90 = metrics_.evict_age_ge90.load(std::memory_order_relaxed);
+    out.victim_age_ms = metrics_.evict_victim_age_ms.load(std::memory_order_relaxed);
+    out.lru_tail_age_ms = metrics_.evict_lru_tail_age_ms.load(std::memory_order_relaxed);
+    out.used_60s = metrics_.evict_used_60s.load(std::memory_order_relaxed);
+    return out;
+  }
 
  private:
   // One owned SSD key: its size plus a hook into the LRU recency list so that
@@ -245,6 +265,7 @@ class PeerSsdManager {
   struct OwnedEntry {
     uint64_t size = 0;
     std::list<std::string>::iterator lru_it;  // position of this key in lru_
+    int64_t last_use_ms = 0;  // steady clock at its last write, read or touch
   };
 
   // Splice |key| to the MRU (front) of the recency list.  Caller holds mutex_
@@ -378,6 +399,14 @@ class PeerSsdManager {
     std::atomic<uint64_t> evict_backend_failures{0};
     std::atomic<uint64_t> writes_in_place{0};
     std::atomic<uint64_t> write_in_place_aborts{0};
+    // EvictionAges().
+    std::atomic<uint64_t> evict_age_lt25{0};
+    std::atomic<uint64_t> evict_age_lt50{0};
+    std::atomic<uint64_t> evict_age_lt90{0};
+    std::atomic<uint64_t> evict_age_ge90{0};
+    std::atomic<uint64_t> evict_victim_age_ms{0};
+    std::atomic<uint64_t> evict_lru_tail_age_ms{0};
+    std::atomic<uint64_t> evict_used_60s{0};
   };
   MetricsCounters metrics_;
 };
