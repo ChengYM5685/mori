@@ -396,8 +396,9 @@ class PoolClient {
   std::unique_ptr<PeerPool> default_pool_;
   std::unique_ptr<benchmark::WorkloadTraceRecorder> workload_recorder_;
 
-  // Legacy default tier, cached from the first configured backend. Read by
-  // re-cache paths that do not yet carry a PoolPolicy decision.
+  // Medium of the paths that write without a routed tier (installing a remote
+  // read into the local pool, RouteAllPutsLocally): under a tiered policy the
+  // entry tier's medium, otherwise the one configured backend's.
   TierType medium_ = TierType::DRAM;
 
   std::unique_ptr<PeerServiceServer> peer_service_;

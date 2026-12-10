@@ -39,6 +39,10 @@
 //   4. The wire      — a cross-node BatchPut lands on a peer whose only medium
 //      is SSD.  PartitionBatchPutTargets used to drop any route that was not
 //      DRAM/HBM, so this is the case that silently failed.
+//   5. Tiered policy — the medium of the paths without a routed tier (a remote
+//      read installed into the local pool) is the entry tier's, whatever order
+//      the policy's backends come in.  That order is parsed from a JSON object
+//      and is not the order the backends were written in.
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -57,6 +61,7 @@
 #include "umbp/common/config.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/pool/policy_config.h"
 #include "umbp/distributed/pool_client.h"
 
 namespace mori::umbp {
@@ -323,6 +328,68 @@ TEST_F(MediumSelectionTest, CrossNodeBatchPutLandsOnSsdPeer) {
     EXPECT_TRUE(get_results[i]) << "key " << keys[i] << " unreadable from the SSD peer";
     if (get_results[i]) {
       EXPECT_EQ(std::memcmp(buffers[i].data(), reads[i].data(), kPageSize), 0);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  5. Tiered policy: the install medium is the entry tier's
+// ---------------------------------------------------------------------------
+
+// A DRAM tier that offloads to an SSD tier, or the reverse; the entry tier is
+// the first one listed unless `entry_tier` names another.
+std::string TieredPolicyJson(const std::string& ssd_dir, bool ssd_entry) {
+  const std::string cap = std::to_string(64ULL << 20) + "B";
+  const std::string marks = "\"high_watermark\":0.95,\"low_watermark\":0.9";
+  const std::string backends = "\"backends\":{\"dram\":{\"type\":\"dram\",\"capacity\":\"" + cap +
+                               "\"},\"ssd\":{\"type\":\"ssd\",\"capacity\":\"" + cap +
+                               "\",\"path\":\"" + ssd_dir + "\",\"staging_slots\":256}}";
+  if (ssd_entry) {
+    return "{\"entry_tier\":\"flash\"," + backends +
+           ",\"tiers\":[{\"name\":\"flash\",\"backends\":{\"ssd\":1}," + marks +
+           "},{\"name\":\"mem\",\"backends\":{\"dram\":1}," + marks + "}]}";
+  }
+  return "{" + backends +
+         ",\"tiers\":[{\"name\":\"hot\",\"backends\":{\"dram\":1},\"offload_to\":[\"ssd\"],"
+         "\"offload_trigger\":\"on_evict\"," +
+         marks + "},{\"name\":\"cold\",\"backends\":{\"ssd\":1}," + marks + "}]}";
+}
+
+TEST(TieredMediumTest, InstallMediumIsTheEntryTiersInEveryBackendOrder) {
+  for (const bool ssd_entry : {false, true}) {
+    const TierType expected = ssd_entry ? TierType::SSD : TierType::DRAM;
+    for (const bool ssd_first : {false, true}) {
+      static std::atomic<uint64_t> counter{0};
+      const fs::path dir =
+          fs::temp_directory_path() / ("umbp_tiered_medium_" + std::to_string(::getpid()) + "_" +
+                                       std::to_string(counter.fetch_add(1)));
+      fs::remove_all(dir);
+      auto loaded = LoadBackendPolicyJson(TieredPolicyJson(dir.string(), ssd_entry));
+      ASSERT_TRUE(loaded.ok()) << loaded.error;
+
+      PoolClientConfig cfg;
+      cfg.io_engine.host = "0.0.0.0";
+      cfg.io_engine.port = 0;
+      cfg.dram_page_size = kPageSize;
+      cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+      std::string error;
+      ASSERT_TRUE(ApplyBackendPolicy(*loaded.config, &cfg, &error)) << error;
+      // Both orders occur in practice; put each one first explicitly.
+      std::stable_sort(cfg.backends.begin(), cfg.backends.end(),
+                       [&](const BackendInstanceConfig& a, const BackendInstanceConfig& b) {
+                         const bool a_ssd = a.tier == TierType::SSD;
+                         const bool b_ssd = b.tier == TierType::SSD;
+                         return ssd_first ? (a_ssd && !b_ssd) : (!a_ssd && b_ssd);
+                       });
+      ASSERT_EQ(cfg.backends.front().tier, ssd_first ? TierType::SSD : TierType::DRAM);
+
+      PoolClient client(std::move(cfg));
+      ASSERT_TRUE(client.Init());
+      EXPECT_EQ(client.Medium(), expected) << (ssd_entry ? "SSD" : "DRAM") << " entry tier, "
+                                           << (ssd_first ? "SSD" : "DRAM") << " backend first";
+      client.Shutdown();
+      std::error_code ec;
+      fs::remove_all(dir, ec);
     }
   }
 }

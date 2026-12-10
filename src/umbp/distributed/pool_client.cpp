@@ -808,6 +808,56 @@ std::vector<BackendInstanceConfig> EffectiveBackendConfigs(const PoolClientConfi
   return {std::move(legacy)};
 }
 
+// The medium for paths that write without a routed tier: installing a remote
+// read into the local pool, and RouteAllPutsLocally.  Under a tiered policy
+// that is the entry tier's medium, the one tier that takes direct puts, so an
+// installed copy follows the same rule as a new put.  It is never taken from a
+// position in `backends`: a policy's backends and a tier's members are parsed
+// from JSON objects, whose order is not the order they were written in.
+// Several entry members pick by weight, then by name.
+TierType InstallMedium(const PoolClientConfig& config,
+                       const std::vector<BackendInstanceConfig>& backends) {
+  if (config.placement_policy != PoolPlacementPolicy::TIERED || config.logical_tiers.empty()) {
+    return backends.front().tier;  // one medium
+  }
+  LogicalTierIndex index;
+  if (!IndexLogicalTiers(config.logical_tiers, &index).empty()) return backends.front().tier;
+
+  const LogicalTierBackendConfig* chosen = nullptr;
+  TierType tier = TierType::UNKNOWN;
+  for (const auto& member : config.logical_tiers[index.entry_tier].members) {
+    const auto backend =
+        std::find_if(backends.begin(), backends.end(),
+                     [&](const BackendInstanceConfig& b) { return b.name == member.backend_name; });
+    if (backend == backends.end()) continue;
+    if (chosen == nullptr || member.weight > chosen->weight ||
+        (member.weight == chosen->weight && member.backend_name < chosen->backend_name)) {
+      chosen = &member;
+      tier = backend->tier;
+    }
+  }
+  if (tier == TierType::UNKNOWN) return backends.front().tier;
+
+  // The install paths look the backend up by medium, which finds the first
+  // instance of that medium; another tier holding the same medium makes that
+  // lookup ambiguous.
+  for (size_t i = 0; i < config.logical_tiers.size(); ++i) {
+    if (i == index.entry_tier) continue;
+    for (const auto& member : config.logical_tiers[i].members) {
+      const auto backend = std::find_if(
+          backends.begin(), backends.end(),
+          [&](const BackendInstanceConfig& b) { return b.name == member.backend_name; });
+      if (backend != backends.end() && backend->tier == tier) {
+        MORI_UMBP_WARN(
+            "[PoolClient] entry tier '{}' and tier '{}' both hold {} backends; remote reads may "
+            "install into '{}' instead of the entry tier",
+            index.names[index.entry_tier], index.names[i], TierTypeName(tier), backend->name);
+      }
+    }
+  }
+  return tier;
+}
+
 std::unique_ptr<PoolPolicy> MakeConfiguredPoolPolicy(
     const PoolClientConfig& config, const BackendRegistry& registry,
     std::shared_ptr<const LogicalTierGraph>* tier_graph) {
@@ -906,7 +956,7 @@ bool PoolClient::Init() {
     Shutdown();
     return false;
   }
-  medium_ = backend_configs.front().tier;  // legacy default for paths without a routed tier
+  medium_ = InstallMedium(config_, backend_configs);
   gpu_to_numa_.clear();
   const bool numa_placement =
       std::any_of(backend_configs.begin(), backend_configs.end(), [](const auto& backend) {
